@@ -25,6 +25,7 @@ dev = [
     "pytest-django>=4.9",
     "redis>=5.0",
     "fakeredis[lua]>=2.26",
+    "psycopg[binary]>=3.2",
 ]
 
 [build-system]

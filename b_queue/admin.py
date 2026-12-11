@@ -17,7 +17,7 @@ from b_queue import conf
 from b_queue.backends.base import QueueBackend
 from b_queue.backends.database import DatabaseBackend
 from b_queue.exceptions import QueueError
-from b_queue.models import Job, ScheduleRun
+from b_queue.models import Job, QueueWorker, ScheduleRun
 from b_queue.record import FAILED
 from b_queue.schedule import schedule
 
@@ -73,6 +73,40 @@ class JobAdmin(admin.ModelAdmin):
             if isinstance(backend, QueueBackend) and backend.retry_job(str(job.id)):
                 count += 1
         self.message_user(request, f'{count} job(s) queued again', messages.SUCCESS)
+
+
+@admin.register(QueueWorker)
+class QueueWorkerAdmin(admin.ModelAdmin):
+    """The worker processes, as their heartbeats last reported them."""
+
+    list_display = (
+        'id',
+        'is_alive',
+        'last_seen_at',
+        'task_path',
+        'processed',
+        'queues',
+        'started_at',
+    )
+    ordering = ('hostname', 'started_at')
+
+    def get_queryset(self, request):
+        queryset = super().get_queryset(request)
+        backend = _database_backend()
+        return queryset.using(backend.db) if backend else queryset
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    @admin.display(boolean=True, description='alive')
+    def is_alive(self, obj):
+        backend = _database_backend()
+        if backend is None:
+            return None
+        return backend.is_alive(obj.last_seen_at, timezone.now())
 
 
 @admin.register(ScheduleRun)

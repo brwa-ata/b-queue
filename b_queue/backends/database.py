@@ -9,9 +9,11 @@ disappears with it on rollback.
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 
 from django.db import IntegrityError, connections, router, transaction
+from django.db.models import Q
 from django.tasks.exceptions import TaskResultDoesNotExist
 from django.tasks.signals import task_finished
 from django.utils import timezone
@@ -19,6 +21,13 @@ from django.utils import timezone
 from b_queue.backends.base import QueueBackend
 from b_queue.exceptions import QueueError
 from b_queue.record import FAILED, READY, RUNNING, SUCCESSFUL, JobRecord, build_result
+
+logger = logging.getLogger('b_queue')
+
+# PostgreSQL channel that wakes idle workers when a job is queued
+CHANNEL = 'b_queue'
+# Rows deleted per statement by prune / flush / clear
+BATCH = 1000
 
 
 def to_record(job) -> JobRecord:
@@ -110,6 +119,8 @@ class DatabaseBackend(QueueBackend):
                         },
                         **state_fields(record),
                     )
+                    if record.available_at <= timezone.now():
+                        self._notify()
                 return None
             except IntegrityError:
                 if not record.unique_key:
@@ -126,6 +137,32 @@ class DatabaseBackend(QueueBackend):
 
         raise QueueError(f'Could not queue {record.task_path}: unique key is contended')
 
+    def _postgres(self) -> bool:
+        return connections[self.db].vendor == 'postgresql'
+
+    def _notify(self) -> None:
+        """Wake the idle workers. Inside a transaction PostgreSQL delivers
+        this at commit (and drops it on rollback), exactly when the job
+        becomes visible."""
+        if self.wake and self._postgres():
+            with connections[self.db].cursor() as cursor:
+                cursor.execute('SELECT pg_notify(%s, %s)', [CHANNEL, ''])
+
+    def wait_for_job(self, timeout, stop):
+        if not (self.wake and self._postgres()):
+            return super().wait_for_job(timeout, stop)
+        connection = connections[self.db]
+        if connection.in_atomic_block:  # a test's transaction
+            return super().wait_for_job(timeout, stop)
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(f'LISTEN {CHANNEL}')
+            wait_for_notify(connection.connection, timeout)
+        except Exception:
+            # e.g. psycopg older than 3.2, or a pooler in transaction mode
+            logger.debug('LISTEN failed, polling instead', exc_info=True)
+            stop.wait(timeout)
+
     def get_record(self, job_id):
         from django.core.exceptions import ValidationError
 
@@ -138,14 +175,14 @@ class DatabaseBackend(QueueBackend):
         return to_record(job)
 
     # -- worker -----------------------------------------------------------
-    def reserve(self, queues, worker_id, now=None):
+    def reserve(self, queues, worker_id, now=None, heartbeat=False):
         for queue in queues:
-            record = self._reserve(queue, worker_id, now or timezone.now())
+            record = self._reserve(queue, worker_id, now or timezone.now(), heartbeat)
             if record:
                 return record
         return None
 
-    def _reserve(self, queue, worker_id, now):
+    def _reserve(self, queue, worker_id, now, heartbeat):
         ready = self.jobs.filter(status=READY, available_at__lte=now)
         if queue != '*':
             ready = ready.filter(queue_name=queue)
@@ -155,15 +192,17 @@ class DatabaseBackend(QueueBackend):
             # workers never wait on, or fight over, the same row
             with transaction.atomic(using=self.db):
                 return self._claim(
-                    ready.select_for_update(skip_locked=True)[:1], worker_id
+                    ready.select_for_update(skip_locked=True)[:1],
+                    worker_id,
+                    heartbeat,
                 )
 
         # No row locks (SQLite): no transaction either, so that the claim is
         # one plain UPDATE that waits its turn instead of failing with
         # "database is locked".
-        return self._claim(ready[:5], worker_id)
+        return self._claim(ready[:5], worker_id, heartbeat)
 
-    def _claim(self, candidates, worker_id):
+    def _claim(self, candidates, worker_id, heartbeat):
         for job in candidates:
             started = timezone.now()
             record = to_record(job)
@@ -178,7 +217,8 @@ class DatabaseBackend(QueueBackend):
 
             # the status check makes the claim atomic even without row locks
             claimed = self.jobs.filter(id=job.id, status=READY).update(
-                **state_fields(record)
+                heartbeat_at=started if heartbeat else None,
+                **state_fields(record),
             )
             if claimed:
                 record.token = record.timeout_at
@@ -193,11 +233,22 @@ class DatabaseBackend(QueueBackend):
         ).update(**state_fields(record))
         return bool(updated)
 
+    def beat(self, record):
+        return bool(
+            self.jobs.filter(
+                id=record.id, status=RUNNING, timeout_at=record.token
+            ).update(heartbeat_at=timezone.now())
+        )
+
     def recover_lost(self, now=None):
         now = now or timezone.now()
         recovered = 0
 
-        for job in self.jobs.filter(status=RUNNING, timeout_at__lt=now):
+        lost = Q(timeout_at__lt=now)
+        if self.heartbeat_timeout:
+            silent_since = now - timedelta(seconds=self.heartbeat_timeout)
+            lost |= Q(heartbeat_at__lt=silent_since)
+        for job in self.jobs.filter(lost, status=RUNNING):
             record = to_record(job)
             self.lost_outcome(record, now)
             if not self.save(record):
@@ -222,6 +273,10 @@ class DatabaseBackend(QueueBackend):
         locks = Lock.objects.using(self.db)
         now = timezone.now()
         locks.filter(key=key, expires_at__lt=now).delete()
+        if locks.filter(key=key).exists():
+            # held: answer without a failed INSERT (each one is an error line
+            # in the PostgreSQL log)
+            return False
         try:
             with transaction.atomic(using=self.db):
                 locks.create(
@@ -283,33 +338,96 @@ class DatabaseBackend(QueueBackend):
         return bool(self.jobs.filter(id=job_id, status=FAILED).delete()[0])
 
     def flush_failed(self):
-        return self.jobs.filter(status=FAILED).delete()[0]
+        return self._delete(self.jobs.filter(status=FAILED))
 
     def prune(self, before, include_failed=False):
         statuses = [SUCCESSFUL, FAILED] if include_failed else [SUCCESSFUL]
-        return self.jobs.filter(status__in=statuses, finished_at__lt=before).delete()[0]
+        return self._delete(
+            self.jobs.filter(status__in=statuses, finished_at__lt=before)
+        )
+
+    def prune_failed(self, before):
+        return self._delete(self.jobs.filter(status=FAILED, finished_at__lt=before))
 
     def clear(self, queue=None):
         ready = self.jobs.filter(status=READY)
         if queue:
             ready = ready.filter(queue_name=queue)
-        return ready.delete()[0]
+        return self._delete(ready)
+
+    def _delete(self, queryset) -> int:
+        """Delete in batches: one huge DELETE holds its locks, and bloats
+        the transaction log, for as long as it runs."""
+        total = 0
+        while True:
+            ids = list(queryset.values_list('id', flat=True)[:BATCH])
+            if not ids:
+                return total
+            total += self.jobs.filter(id__in=ids).delete()[0]
+            if len(ids) < BATCH:
+                return total
+
+    # -- workers ----------------------------------------------------------
+    @property
+    def _workers(self):
+        from b_queue.models import QueueWorker
+
+        return QueueWorker.objects.using(self.db)
+
+    def worker_seen(self, info):
+        info = dict(info)
+        self._workers.update_or_create(id=info.pop('id'), defaults=info)
+
+    def worker_gone(self, worker_id):
+        self._workers.filter(id=worker_id).delete()
+
+    def workers(self):
+        now = timezone.now()
+        # a worker that was killed never says goodbye: forget it after a day
+        self._workers.filter(last_seen_at__lt=now - timedelta(days=1)).delete()
+        found = []
+        for row in self._workers.order_by('hostname', 'started_at').values():
+            row['alive'] = self.is_alive(row['last_seen_at'], now)
+            found.append(row)
+        return found
 
     def stats(self):
-        from django.db.models import Count
+        from django.db.models import Count, Min
 
         now = timezone.now()
         waiting = self.jobs.filter(status=READY)
-        queues = dict(
+        rows = (
             waiting.filter(available_at__lte=now)
-            .values_list('queue_name')
-            .annotate(Count('id'))
+            .values('queue_name')
+            .annotate(size=Count('id'), since=Min('available_at'))
             .order_by('queue_name')
         )
+        queues, oldest = {}, None
+        for row in rows:
+            queues[row['queue_name']] = row['size']
+            if oldest is None or row['since'] < oldest:
+                oldest = row['since']
         return {
             'ready': sum(queues.values()),
             'delayed': waiting.filter(available_at__gt=now).count(),
             'running': self.jobs.filter(status=RUNNING).count(),
             'failed': self.jobs.filter(status=FAILED).count(),
             'queues': queues,
+            'latency': max((now - oldest).total_seconds(), 0) if oldest else 0,
         }
+
+
+def wait_for_notify(raw, timeout: float) -> None:
+    """Wait on a LISTENing psycopg connection for one notification."""
+    if callable(getattr(raw, 'notifies', None)):  # psycopg 3.2+
+        for _ in raw.notifies(timeout=timeout, stop_after=1):
+            pass
+        return
+
+    import select  # psycopg2
+
+    raw.poll()
+    if not raw.notifies:
+        select.select([raw], [], [], timeout)
+        raw.poll()
+    raw.notifies.clear()

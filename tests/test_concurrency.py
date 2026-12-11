@@ -5,6 +5,7 @@ locks, so this runs on PostgreSQL only:
 """
 
 import threading
+import time
 
 import pytest
 from django.db import connection, connections
@@ -74,3 +75,74 @@ def test_a_schedule_slot_is_claimed_once():
 
     in_threads(8, claim)
     assert len(wins) == 1
+
+
+def test_an_idle_worker_wakes_up_when_a_job_is_queued():
+    from django.db import transaction
+
+    backend = task_backends['default']
+    stop = threading.Event()
+    waited = []
+
+    def wait(number):
+        started = time.monotonic()
+        backend.wait_for_job(10, stop)
+        waited.append(time.monotonic() - started)
+
+    waiter = threading.Thread(target=lambda: _closing(wait, 0))
+    waiter.start()
+    time.sleep(0.5)
+
+    # a rolled back enqueue wakes nobody
+    try:
+        with transaction.atomic():
+            tasks.add.enqueue(1, 1)
+            raise RuntimeError
+    except RuntimeError:
+        pass
+    time.sleep(0.5)
+    assert waited == []
+
+    tasks.add.enqueue(1, 2)  # committed: wakes the worker
+    waiter.join(timeout=5)
+    assert len(waited) == 1 and waited[0] < 3
+
+
+def _closing(target, number):
+    try:
+        target(number)
+    finally:
+        connections.close_all()
+
+
+def test_the_next_job_query_uses_an_index():
+    """With a backlog, finding the next job must not sort every ready row."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from b_queue.models import Job
+
+    now = timezone.now()
+    Job.objects.bulk_create(
+        Job(
+            task_path='tests.tasks.add',
+            queue_name=f'q{number % 3}',
+            priority=number % 5,
+            enqueued_at=now,
+            available_at=now - timedelta(seconds=number),
+            status='SUCCESSFUL' if number % 2 else 'READY',
+        )
+        for number in range(20000)
+    )
+    with connection.cursor() as cursor:
+        cursor.execute('ANALYZE b_queue_job')
+
+    backend = task_backends['default']
+    for queue in ('*', 'q1'):
+        ready = backend.jobs.filter(status='READY', available_at__lte=now)
+        if queue != '*':
+            ready = ready.filter(queue_name=queue)
+        query = ready.order_by('-priority', 'available_at', 'enqueued_at')[:1]
+        plan = query.explain()
+        assert 'b_queue_job_' in plan and 'Sort' not in plan, plan

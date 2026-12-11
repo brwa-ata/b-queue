@@ -30,15 +30,23 @@ def run_worker(options: dict, write=print) -> int:
     """One worker in this process, until it is told to stop."""
     from b_queue.backends.base import get_queue_backend
 
+    backend = get_queue_backend(options['backend'])
     worker = Worker(
-        get_queue_backend(options['backend']),
+        backend,
         queues=options['queues'],
         sleep=options['sleep'],
+        max_sleep=options.get('max_sleep'),
         stop_when_empty=options['stop_when_empty'],
         max_jobs=options['max_jobs'],
         max_time=options['max_time'],
+        heartbeat=True,
+        watchdog=True,
         output=None if options['quiet'] else write,
     )
+
+    if options.get('check', True):
+        for warning in backend.setup_warnings():
+            write(f'WARNING: {warning}')
 
     # first signal: finish the current job, then exit. A second Ctrl+C
     # interrupts the job (it is retried or failed like any other error).
@@ -96,6 +104,16 @@ class Command(QueueCommand):
             help='Seconds to wait when the queue is empty (default: 1)',
         )
         parser.add_argument(
+            '--max-sleep',
+            type=float,
+            default=5.0,
+            help=(
+                'While the queue stays empty the wait doubles up to this '
+                '(default: 5). A new job wakes the worker at once on PostgreSQL '
+                'and Redis.'
+            ),
+        )
+        parser.add_argument(
             '--stop-when-empty',
             action='store_true',
             help='Exit once there is nothing left to run',
@@ -117,6 +135,7 @@ class Command(QueueCommand):
                 name.strip() for name in options['queue'].split(',') if name.strip()
             ],
             'sleep': options['sleep'],
+            'max_sleep': options['max_sleep'],
             'stop_when_empty': options['stop_when_empty'],
             'max_jobs': options['max_jobs'],
             'max_time': options['max_time'],
@@ -142,8 +161,12 @@ class Command(QueueCommand):
         stopping = threading.Event()
 
         def start(index: int):
-            # only one process runs the scheduler
-            child = dict(settings, schedule=settings['schedule'] and index == 0)
+            # only one process runs the scheduler and checks the setup
+            child = dict(
+                settings,
+                schedule=settings['schedule'] and index == 0,
+                check=index == 0,
+            )
             process = context.Process(target=_child, args=(child,), daemon=False)
             process.start()
             return process
@@ -163,7 +186,10 @@ class Command(QueueCommand):
         while not stopping.is_set():
             for index, process in enumerate(workers):
                 if not process.is_alive() and restart:
-                    self.stderr.write(f'Worker {index} exited, starting a new one')
+                    self.stderr.write(
+                        f'Worker {index} exited (status {process.exitcode}), '
+                        'starting a new one'
+                    )
                     workers[index] = start(index)
             if not restart and not any(process.is_alive() for process in workers):
                 break

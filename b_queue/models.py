@@ -27,6 +27,8 @@ class Job(models.Model):
     finished_at = models.DateTimeField(null=True, blank=True)
     last_attempted_at = models.DateTimeField(null=True, blank=True)
     timeout_at = models.DateTimeField(null=True, blank=True)
+    # While running: the last sign of life from the worker running it
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
 
     worker_ids = models.JSONField(default=list)
     # Held (not null) while the job blocks other enqueues with the same key.
@@ -44,10 +46,21 @@ class Job(models.Model):
     class Meta:
         db_table = 'b_queue_job'
         indexes = [
-            # the worker's "next job" query
+            # the worker's "next job" query, on named queues ...
             models.Index(
-                fields=['status', 'queue_name', '-priority', 'available_at'],
-                name='b_queue_job_next_idx',
+                fields=[
+                    'status',
+                    'queue_name',
+                    '-priority',
+                    'available_at',
+                    'enqueued_at',
+                ],
+                name='b_queue_job_queue_idx',
+            ),
+            # ... and on every queue (`queue_work` without --queue)
+            models.Index(
+                fields=['status', '-priority', 'available_at', 'enqueued_at'],
+                name='b_queue_job_ready_idx',
             ),
             models.Index(fields=['status', 'timeout_at'], name='b_queue_job_lost_idx'),
             models.Index(fields=['status', 'finished_at'], name='b_queue_job_done_idx'),
@@ -95,3 +108,44 @@ class Lock(models.Model):
 
     def __str__(self) -> str:
         return self.key
+
+
+class QueueWorker(models.Model):
+    """A running worker process, as last reported by its heartbeat."""
+
+    id = models.CharField(max_length=64, primary_key=True)
+    hostname = models.CharField(max_length=255)
+    pid = models.IntegerField()
+    queues = models.JSONField(default=list)
+    started_at = models.DateTimeField()
+    last_seen_at = models.DateTimeField()
+    # the job it is running now, if any
+    job_id = models.CharField(max_length=64, null=True, blank=True)
+    task_path = models.CharField(max_length=255, null=True, blank=True)
+    processed = models.IntegerField(default=0)
+
+    class Meta:
+        db_table = 'b_queue_worker'
+        verbose_name = 'worker'
+        verbose_name_plural = 'workers'
+
+    def __str__(self) -> str:
+        return self.id
+
+
+class OutboxJob(models.Model):
+    """A job that could not be sent to Redis (it was unreachable). Workers
+    send it on as soon as Redis answers again."""
+
+    id = models.UUIDField(primary_key=True)
+    backend_name = models.CharField(max_length=100)
+    data = models.TextField()  # the JobRecord as JSON
+    created_at = models.DateTimeField(auto_now_add=True)
+    error = models.TextField(blank=True)
+
+    class Meta:
+        db_table = 'b_queue_outbox'
+        indexes = [models.Index(fields=['created_at'], name='b_queue_outbox_idx')]
+
+    def __str__(self) -> str:
+        return str(self.id)

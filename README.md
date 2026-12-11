@@ -12,6 +12,12 @@ Laravel-style queues and scheduled tasks for Django's built-in task framework
 - Safe by construction: a job is taken by exactly one worker, a schedule slot
   is queued exactly once however many servers run the scheduler, and jobs
   whose worker crashed are recovered.
+- Built for production load: worker **heartbeats** (a killed worker's job is
+  back on the queue within a minute), a **watchdog** for jobs that hang
+  beyond interruption, idle workers **woken instantly** on a new job, a
+  database **outbox** while Redis is down, automatic pruning, and a
+  `queue_status` **health check**. Load-tested with 20,000 jobs and workers
+  killed mid-run: nothing lost.
 - No dependencies besides Django (`redis` only if you use the Redis backend).
 
 Requires Python 3.13+ and Django 6.0+.
@@ -333,6 +339,12 @@ stopwaitsecs=630
 - `--processes 2` runs two jobs in parallel; raise it if jobs queue up.
 - `TimeoutStopSec` / `stopwaitsecs` is how long a stop waits for the job in
   progress. Keep it above your longest task timeout (default 600 seconds).
+  With Docker the same setting is `stop_grace_period` (default only 10s).
+  A worker killed before its job finished is not a disaster (the job is
+  recovered within about a minute, see below), but it is cleaner to let it
+  finish.
+- `Restart=always` / `autorestart=true` matters: a worker whose job hangs
+  beyond rescue ends itself (the watchdog) and relies on being restarted.
 - Use the same user and environment variables as your web service, so the
   worker reads the same settings.
 
@@ -354,15 +366,19 @@ worker is back (within `SCHEDULE_GRACE`, 5 minutes by default).
 sudo systemctl status myproject-worker
 journalctl -u myproject-worker -f        # one line per job: RUNNING / DONE / FAIL / RETRY
 python manage.py schedule_list           # entries and their next run
-python manage.py queue_status            # ready / delayed / running / failed
+python manage.py queue_status            # counts, latency, workers alive
 python manage.py queue_failed            # what failed, and why (--trace)
 ```
+
+To be alerted when something is wrong, run `queue_status` with limits from
+your monitoring (see [Monitoring](#monitoring)).
 
 Things to watch:
 
 - Schedule times follow `settings.TIME_ZONE`, not the server clock's zone.
-- With the Redis backend, enable persistence (AOF) on the server's Redis so
-  queued jobs survive a Redis restart.
+- With the Redis backend, see [Redis in production](#redis-in-production):
+  persistence on, no eviction. The worker prints a `WARNING:` line at start
+  when it can tell that Redis is set up to lose jobs.
 - On several app servers you can run the same service on each: a job is taken
   by one worker only and every schedule slot is queued once.
 
@@ -399,11 +415,16 @@ place is harmless.
 | `--queue high,default` | Queues to work, in priority order. Default: all. |
 | `--schedule` | Also run the scheduler. |
 | `--processes N` | N worker processes, restarted if one dies. |
-| `--sleep 1` | Seconds to wait when the queue is empty. |
+| `--sleep 1` / `--max-sleep 5` | Seconds to wait when the queue is empty: starts at `--sleep`, doubles up to `--max-sleep`. |
 | `--max-jobs N` / `--max-time S` | Exit after N jobs / S seconds (let the process manager restart it; frees memory). |
 | `--stop-when-empty` | Exit when nothing is left. |
 | `--backend alias` | Which `TASKS` entry. |
 | `--quiet` | No per-job output. |
+
+An idle worker waits `--sleep` seconds, then twice as long each time it finds
+nothing, up to `--max-sleep`. On PostgreSQL (`LISTEN/NOTIFY`) and Redis a new
+job wakes the idle workers at once, so the wait only matters for delayed jobs
+and retries coming due; on other databases it is the longest a new job waits.
 
 Other commands: `queue_status`, `queue_failed`, `queue_retry`, `queue_forget`,
 `queue_flush`, `queue_clear [--queue name]`, `queue_prune [--hours 168] [--failed]`,
@@ -411,6 +432,51 @@ Other commands: `queue_status`, `queue_failed`, `queue_retry`, `queue_forget`,
 
 Logs go to the `b_queue` logger (retries, recovered jobs) and to Django's
 `django.tasks` logger (job started / finished / failed with traceback).
+
+### Monitoring
+
+Each worker reports itself every `HEARTBEAT` seconds. `queue_status` shows the
+counts, the **latency** (how long the oldest ready job has waited: the number
+that tells you whether the workers keep up) and every worker with what it is
+running:
+
+```text
+ready    12
+delayed  3
+running  4
+failed   0
+  queue default: 12 ready
+latency  0.4s
+workers  4 alive
+  web1-4121-a3f9c1  alive, seen 2s ago, 18342 job(s) running orders.tasks.send_receipt
+```
+
+It doubles as a health check: with limits it exits with status 1 (and says
+why) when one is crossed, so cron, a monitoring agent or a container health
+check can alert on it:
+
+```bash
+python manage.py queue_status --min-workers 2 --max-latency 120 --max-failed 50
+python manage.py queue_status --json          # everything, for scripts
+```
+
+With the database backend the admin also has a **Workers** page.
+
+**Errors (Sentry and the like).** A job that fails for good is logged at
+`ERROR` level with its traceback by the `django.tasks` logger, and jobs lost
+with a dead worker by the `b_queue` logger. Sentry's Django/logging
+integration picks those up with no extra code. Retries are `WARNING`s (a
+breadcrumb in Sentry). For anything else, connect to Django's signal:
+
+```python
+from django.dispatch import receiver
+from django.tasks.signals import task_finished
+
+@receiver(task_finished)
+def on_job_finished(sender, task_result, **kwargs):
+    if task_result.status == 'FAILED':
+        ...  # page someone, post to Slack, ...
+```
 
 ## Redis
 
@@ -423,8 +489,9 @@ TASKS = {
 }
 ```
 
-Everything above works the same; no table is used (schedule state and locks
-live in Redis too). You can also run both: keep `default` on the database and
+Everything above works the same; jobs, schedule state and locks live in
+Redis. Keep `b_queue` installed and migrated all the same: its outbox table
+holds new jobs while Redis is unreachable. You can also run both: keep `default` on the database and
 add a second alias for Redis, then pick per task with
 `@task(backend='redis')` and run `queue_work --backend redis`.
 
@@ -433,8 +500,46 @@ Redis cannot join your database transaction, so an enqueue made inside
 rollback. Set `'ENQUEUE_ON_COMMIT': False` to send immediately, or to a
 database alias to follow that database's transactions.
 
-Use a Redis with persistence (AOF) if queued jobs must survive a Redis
-restart.
+### Redis in production
+
+**Give the queue a Redis it does not share with a cache**, or at least one
+whose `maxmemory-policy` is `noeviction` (or a `volatile-*` policy). With
+`allkeys-lru` (common for caches) Redis deletes keys when memory runs out,
+and those can be queued jobs. A worker that finds a queued job without its
+data logs an `ERROR` ("data is gone from Redis"), but the job is lost.
+
+**Turn on persistence** (`appendonly yes`, the default `appendfsync everysec`)
+so queued jobs survive a Redis restart. Without it, everything queued since
+the last snapshot is gone.
+
+```conf
+# redis.conf of the queue's Redis
+appendonly yes
+maxmemory-policy noeviction
+```
+
+The worker checks both at start (where `CONFIG`/`INFO` are allowed) and prints
+a `WARNING:` line for each problem.
+
+**When Redis is unreachable.** The client gives up on a dead connection after
+a few seconds (it does not hang a request) and retries a failed command 3
+times within about a second, which rides out a restart or failover. If Redis
+still cannot be reached, a new job is written to the database instead (the
+`b_queue_outbox` table, so keep `b_queue` migrated) and the caller carries on;
+the workers move it to Redis as soon as Redis answers again. The workers
+themselves log the outage and keep retrying. Set `'OUTBOX': False` to get the
+error raised instead. Should the database be unavailable too, an enqueue made
+after a commit logs the full job (`CRITICAL`, enough to queue it again by
+hand) instead of turning the finished request into an error page.
+
+Client settings can be changed with `'CLIENT'`, passed to `redis.Redis`:
+
+```python
+'OPTIONS': {
+    'URL': 'redis://queue-redis:6379/0',
+    'CLIENT': {'socket_timeout': 10, 'socket_connect_timeout': 5},
+},
+```
 
 ## Multi-tenancy (optional)
 
@@ -651,8 +756,10 @@ recalculate_balance.with_context(tenant=5).enqueue(partner_id) # from a shell or
 
 ## Django admin
 
-With the database backend and `django.contrib.admin` installed, two read-only
-pages appear under **Queue**. There is nothing to configure.
+With the database backend and `django.contrib.admin` installed, read-only
+pages appear under **Queue**: Jobs, Schedules and Workers (each running worker
+process, whether it is alive and what it is running). There is nothing to
+configure.
 
 **Jobs** lists every job still stored: task, status, queue, the schedule entry
 that queued it (if any), attempts and times. Filter by status, queue or
@@ -677,16 +784,25 @@ Good to know:
   (`when()`, `between()`, `without_overlapping()`, or found later than
   `SCHEDULE_GRACE`) queues nothing.
 - History goes back as far as the stored jobs: successful jobs are pruned
-  after `KEEP_RESULTS` (7 days by default).
-- Staff users need the "view job" / "view schedule" permissions.
+  after `KEEP_RESULTS` (7 days by default), failed ones after `KEEP_FAILED`
+  (30 days).
+- A worker is "alive" on the Workers page while its heartbeats arrive (within
+  `HEARTBEAT_TIMEOUT`). A worker that stopped cleanly leaves the page; one that
+  was killed shows as not alive for a day, then is forgotten.
+- Staff users need the "view job" / "view schedule" / "view worker"
+  permissions.
 - With the Redis backend the jobs are not in the database, so use
   `queue_status`, `queue_failed` and `schedule_list` instead. The Schedules
   page still lists such entries, without job tracking.
 - If the queue lives in another database (`OPTIONS['DATABASE']`), the pages
   read from that database.
 
-Upgrading from an earlier install: run `python manage.py migrate` once; the
-job table gained a `schedule` column.
+Upgrading from an earlier install: run `python manage.py migrate`. Migration
+`0003` adds the heartbeat column, the worker and outbox tables, and replaces
+the "next job" index with two that also cover `queue_work` without `--queue`.
+Building an index blocks writes to the job table while it runs: instant on a
+table of a few thousand rows, but with millions of stored jobs run
+`queue_prune` first, or migrate at a quiet time.
 
 ## Settings
 
@@ -697,12 +813,18 @@ Per backend, in `TASKS[alias]['OPTIONS']`:
 | `TRIES` | `1` | Default `tries` for tasks that do not set it. |
 | `BACKOFF` | `60` | Default `backoff`. |
 | `TIMEOUT` | `600` | Default `timeout`. |
-| `KEEP_RESULTS` | `604800` | Seconds successful jobs are kept (workers prune them). `None` keeps them. Failed jobs are kept until you delete them. |
+| `KEEP_RESULTS` | `604800` | Seconds successful jobs are kept (workers prune them). `None` keeps them. |
+| `KEEP_FAILED` | `2592000` | Seconds failed jobs are kept (30 days). `None` keeps them until you delete them. |
 | `LOST_GRACE` | `30` | Seconds past its timeout before a running job counts as lost. |
+| `HEARTBEAT` | `10` | Seconds between a worker's heartbeats. `None` turns heartbeats off (lost jobs are then only found after timeout + `LOST_GRACE`). |
+| `HEARTBEAT_TIMEOUT` | `60` | A running job whose worker sent no heartbeat for this long counts as lost. |
+| `WAKE` | `True` | Wake idle workers when a job is queued (PostgreSQL `NOTIFY`, a Redis list). PostgreSQL commits transactions that sent a `NOTIFY` one at a time; only at thousands of enqueueing commits per second does that matter, and `False` then turns it off (workers poll, see `--max-sleep`). Workers connected through PgBouncer in transaction mode cannot `LISTEN` and simply poll. |
 | `OVERLAP_RETRY` | `5` | Seconds before a job held back by `without_overlapping` is looked at again. |
 | `ENQUEUE_ON_COMMIT` | DB: `False`, Redis: `True` | `True` (the `default` database), a database alias, or the dotted path of a function returning one. See [Redis](#redis) and [Multi-tenancy](#multi-tenancy-optional). |
 | `DATABASE` | router's choice | Database alias of the job table (database backend). |
 | `URL`, `PREFIX` | `redis://localhost:6379/0`, `b_queue` | Redis backend. |
+| `CLIENT` | timeouts, retry | Redis backend: extra `redis.Redis` arguments. See [Redis in production](#redis-in-production). |
+| `OUTBOX` / `OUTBOX_DATABASE` | `True` / router's choice | Redis backend: keep new jobs in the database while Redis is unreachable. |
 
 `TASKS[alias]['QUEUES']` restricts the allowed queue names; by default any
 name is accepted.
@@ -746,8 +868,9 @@ test settings (or use `captureOnCommitCallbacks(execute=True)`).
 | Case | What happens |
 | --- | --- |
 | Two workers reach for the same job | One gets it. Database: `SELECT ... FOR UPDATE SKIP LOCKED` (PostgreSQL, MySQL 8+) or an atomic conditional `UPDATE` (SQLite). Redis: one Lua script. |
-| A worker is killed mid-job (deploy, OOM, power) | After the job's timeout + `LOST_GRACE` it is found by any worker or scheduler: retried if it has tries left, otherwise failed with `JobTimedOut`. |
+| A worker is killed mid-job (deploy, OOM, power) | Its heartbeats stop; after `HEARTBEAT_TIMEOUT` (60s) another worker finds the job: retried if it has tries left, otherwise failed with `JobTimedOut`. (Without heartbeats: after timeout + `LOST_GRACE`.) |
 | A job hangs | It is interrupted at its timeout (`JobTimedOut`) and retried or failed like any error. |
+| A job hangs where it cannot be interrupted (inside a C library) | 10 seconds past its timeout the watchdog thread hands the job back to the queue and ends the worker process; the process manager (or `--processes`) starts a new one. |
 | A slow job is given up on, then finishes anyway | Its late result is discarded; it cannot overwrite the retry's state. |
 | The same unique job is enqueued twice at once | One job. A unique index (database) or an atomic script (Redis) decides. |
 | The request that enqueued a job rolls back | The job is not queued. |
@@ -755,6 +878,9 @@ test settings (or use `captureOnCommitCallbacks(execute=True)`).
 | The server was down over a slot | Run if found within `SCHEDULE_GRACE`, else skipped. |
 | The task's code was deleted while jobs were queued | Those jobs fail with the import error; the worker keeps going. |
 | The database or Redis goes away | Workers log it and keep polling until it is back. |
+| Redis is unreachable when a job is queued | The job waits in the database (outbox) and is moved to Redis when it is back. |
+| Redis evicted queued jobs (out of memory) | Logged as an `ERROR`; avoid it with `noeviction`, see [Redis in production](#redis-in-production). |
+| A large backlog | Finding the next job is one index lookup, whatever the backlog. Old jobs are deleted in batches of 1,000 by one worker per hour. |
 | Deploy / restart | SIGTERM: the job in progress finishes, then the worker exits. |
 
 ### Good to know
@@ -764,8 +890,12 @@ test settings (or use `captureOnCommitCallbacks(execute=True)`).
   `tries > 1` a job whose worker died mid-run runs again, so make such tasks
   safe to repeat.
 - The in-job timeout uses `SIGALRM`: Linux/macOS, which is what `queue_work`
-  runs on. On Windows a hung job is only caught by lost-job recovery. Keep
+  runs on. On Windows a hung job is only caught by the watchdog. Keep
   `timeout` above the longest real run.
+- Heartbeats come from a thread. Code that holds Python's GIL for more than
+  `HEARTBEAT_TIMEOUT` seconds without a break (rare: pure-Python loops and
+  most C libraries let go of it) would look like a dead worker and its job
+  would be run again; raise `HEARTBEAT_TIMEOUT` if you have such tasks.
 - The scheduler's resolution is one minute.
 - SQLite is fine for development and small sites; use PostgreSQL/MySQL or
   Redis when several workers process a lot of jobs.
@@ -777,12 +907,35 @@ uv sync
 uv run pytest                                   # SQLite + an in-memory fake Redis
 
 # against real services
+BQ_TEST_POSTGRES=postgres://postgres@localhost:5432/postgres \
 BQ_TEST_REDIS=redis://localhost:6379/15 uv run pytest
-BQ_TEST_POSTGRES=postgres://postgres@localhost:5432/postgres uv run --with "psycopg[binary]" pytest
 ```
 
 The concurrency tests (several threads racing for jobs, unique keys and
-schedule slots) only run on PostgreSQL.
+schedule slots, waking idle workers, the "next job" query plan) only run on
+PostgreSQL. GitHub Actions runs the suite on SQLite and on PostgreSQL + Redis.
+
+### Load test
+
+`tests/load.py` queues thousands of jobs, runs several `queue_work`
+processes, SIGKILLs some of them mid-run and checks that every job still
+ran. With `--outage` (Redis) it also stops Redis while jobs are being queued.
+It uses a database of its own (`b_queue_load`, created on first run) and
+starts its own `redis-server`, so it touches nothing else.
+
+```bash
+uv run python -m tests.load --backend default --jobs 20000 --workers 8 --kill 3
+uv run python -m tests.load --backend redis --jobs 20000 --workers 8 --kill 3 --outage
+```
+
+On a laptop (PostgreSQL 16, Redis 8, jobs of 5 ms, 8 workers, 3 killed):
+
+| | PostgreSQL | Redis |
+| --- | --- | --- |
+| Queueing (one process) | ~2,800 jobs/s | ~1,200 jobs/s with a staged outage |
+| Running | ~770 jobs/s | ~920 jobs/s |
+| Jobs lost | 0 of 20,000 | 0 of 20,020 (20 went through the outbox) |
+| Idle worker picks up a new job | ~20 ms | ~20 ms |
 
 ## License
 

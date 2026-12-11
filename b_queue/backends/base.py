@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import threading
 import uuid
 from datetime import datetime
 
@@ -22,6 +24,8 @@ from django.utils.module_loading import import_string
 from b_queue.context import capture
 from b_queue.record import JobRecord, build_result
 from b_queue.task import QueueTask, validate_options
+
+logger = logging.getLogger('b_queue')
 
 DAY = 24 * 60 * 60
 
@@ -67,6 +71,16 @@ class QueueBackend(BaseTaskBackend):
         self.overlap_retry = options.get('OVERLAP_RETRY', 5)
         # How long successful jobs are kept (seconds); None keeps them
         self.keep_results = options.get('KEEP_RESULTS', 7 * DAY)
+        # How long failed jobs are kept (seconds); None keeps them
+        self.keep_failed = options.get('KEEP_FAILED', 30 * DAY)
+        # Seconds between a worker's heartbeats; None turns heartbeats off
+        self.heartbeat = options.get('HEARTBEAT', 10)
+        # A running job whose worker sent no heartbeat for this long counts
+        # as lost (the worker was killed); see Worker
+        self.heartbeat_timeout = options.get('HEARTBEAT_TIMEOUT', 60)
+        # Wake idle workers the moment a job is queued (PostgreSQL
+        # LISTEN/NOTIFY, a Redis list); otherwise they poll
+        self.wake = options.get('WAKE', True)
         self.enqueue_on_commit = options.get(
             'ENQUEUE_ON_COMMIT', self.enqueue_on_commit_default
         )
@@ -95,7 +109,9 @@ class QueueBackend(BaseTaskBackend):
         if alias:
             # the worker must not run ahead of the data the job was queued
             # for, and a rolled back request must queue nothing
-            transaction.on_commit(lambda: self._store(record, task), using=alias)
+            transaction.on_commit(
+                lambda: self._store_after_commit(record, task), using=alias
+            )
             return build_result(record, task), True
 
         return self._store(record, task)
@@ -185,13 +201,41 @@ class QueueBackend(BaseTaskBackend):
         return alias if connections[alias].in_atomic_block else None
 
     def _store(self, record, task):
-        holder = self.store(record)
+        try:
+            holder = self.store(record)
+        except Exception as error:
+            if not self.store_elsewhere(record, error):
+                raise
+            # kept for later (the outbox): it counts as queued
+            return build_result(record, task), True
+
         if holder is not None:
             return build_result(holder), False
 
         result = build_result(record, task)
         task_enqueued.send(sender=type(self), task_result=result)
         return result, True
+
+    def _store_after_commit(self, record, task):
+        """The caller's transaction is committed already: raising here would
+        turn a request that did its work into an error page (and invite the
+        user to do it twice). Log the job in full instead, so it can be
+        queued again by hand."""
+        try:
+            self._store(record, task)
+        except Exception:
+            logger.critical(
+                'Could not queue job %s %s after the commit; the job is lost: %s',
+                record.task_path,
+                record.id,
+                record.to_json(),
+                exc_info=True,
+            )
+
+    def store_elsewhere(self, record: JobRecord, error: Exception) -> bool:
+        """The storage refused a new job. True: it was kept somewhere else
+        and will be queued later. The database backend has nowhere else."""
+        return False
 
     # -- helpers for subclasses -------------------------------------------
     @staticmethod
@@ -200,14 +244,23 @@ class QueueBackend(BaseTaskBackend):
             return False
         return (now - holder.enqueued_at).total_seconds() > holder.unique_for
 
-    def lost_outcome(self, record: JobRecord, now: datetime) -> bool:
+    def lost_outcome(
+        self, record: JobRecord, now: datetime, reason: str | None = None
+    ) -> bool:
         """Update a record whose worker vanished. True: it goes back on the
         queue; False: it is failed for good."""
-        record.add_error(
-            'b_queue.exceptions.JobTimedOut',
-            f'Still running {record.timeout}s after it started: the worker '
-            'was stopped mid-job or the job hung.',
-        )
+        if reason is None:
+            if record.timeout_at is None or now >= record.timeout_at:
+                reason = (
+                    f'Still running {record.timeout}s after it started: the '
+                    'worker was stopped mid-job or the job hung.'
+                )
+            else:
+                reason = (
+                    f'Its worker sent no heartbeat for {self.heartbeat_timeout}s: '
+                    'the worker process was killed or crashed mid-job.'
+                )
+        record.add_error('b_queue.exceptions.JobTimedOut', reason)
         record.timeout_at = None
         if record.attempts < record.tries:
             record.status = 'READY'
@@ -227,10 +280,50 @@ class QueueBackend(BaseTaskBackend):
         """Raises TaskResultDoesNotExist."""
         raise NotImplementedError
 
-    def reserve(self, queues, worker_id: str, now=None) -> JobRecord | None:
+    def reserve(
+        self, queues, worker_id: str, now=None, heartbeat: bool = False
+    ) -> JobRecord | None:
         """Atomically take the next ready job and mark it running. `queues`
-        is a list in priority order; ['*'] means every queue."""
+        is a list in priority order; ['*'] means every queue. `heartbeat`:
+        the worker will call beat() while the job runs, so the job counts as
+        lost once the beats stop (not only once its timeout passed)."""
         raise NotImplementedError
+
+    def beat(self, record: JobRecord) -> bool:
+        """The worker running `record` is alive. False: the reservation is
+        gone (the job was taken over)."""
+        raise NotImplementedError
+
+    def wait_for_job(self, timeout: float, stop: threading.Event) -> None:
+        """Block until a job may have been queued, `timeout` passed or
+        `stop` was set. The default only waits out the timeout."""
+        stop.wait(timeout)
+
+    def setup_warnings(self) -> list[str]:
+        """Warnings about the storage's setup, logged when a worker starts."""
+        return []
+
+    def drain_outbox(self, limit: int = 500) -> int:
+        """Queue the jobs store_elsewhere() kept aside. Returns how many."""
+        return 0
+
+    # -- workers (queue_status, the admin) --------------------------------
+    def worker_seen(self, info: dict) -> None:
+        """Record a worker's heartbeat: {'id', 'hostname', 'pid', 'queues',
+        'started_at', 'last_seen_at', 'job_id', 'task_path', 'processed'}."""
+        raise NotImplementedError
+
+    def worker_gone(self, worker_id: str) -> None:
+        raise NotImplementedError
+
+    def workers(self) -> list[dict]:
+        """The workers seen lately, as given to worker_seen(), each with
+        'alive': whether it was seen within HEARTBEAT_TIMEOUT."""
+        raise NotImplementedError
+
+    def is_alive(self, last_seen: datetime, now: datetime) -> bool:
+        limit = self.heartbeat_timeout or 60
+        return (now - last_seen).total_seconds() <= limit
 
     def save(self, record: JobRecord) -> bool:
         """Write the state of a job this worker reserved: finished, or back
@@ -273,12 +366,18 @@ class QueueBackend(BaseTaskBackend):
         """Delete finished jobs older than `before`."""
         raise NotImplementedError
 
+    def prune_failed(self, before: datetime) -> int:
+        """Delete failed jobs that failed before `before`."""
+        raise NotImplementedError
+
     def clear(self, queue: str | None = None) -> int:
         """Delete the jobs still waiting to run."""
         raise NotImplementedError
 
     def stats(self) -> dict:
-        """{'ready', 'delayed', 'running', 'failed', 'queues': {name: ready}}"""
+        """{'ready', 'delayed', 'running', 'failed', 'queues': {name: ready},
+        'latency': seconds the longest waiting ready job has waited (0 when
+        nothing waits)}"""
         raise NotImplementedError
 
 

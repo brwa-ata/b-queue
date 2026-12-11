@@ -467,6 +467,7 @@ def test_prune_and_clear(on, run, backend, alias):
         'running': 0,
         'failed': 0,
         'queues': {},
+        'latency': 0,
     }
 
 
