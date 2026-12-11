@@ -1,6 +1,6 @@
 [project]
 name = "b-queue"
-version = "0.1.0"
+version = "0.2.0"
 description = "Laravel-style queues and scheduled tasks for Django's built-in task framework, stored in your database or Redis."
 readme = "README.md"
 license = "MIT"

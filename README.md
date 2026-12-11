@@ -59,8 +59,17 @@ uv lock --upgrade-package b-queue && uv sync
 pip install --upgrade --force-reinstall "b-queue @ git+https://github.com/brwa-ata/b-queue"
 ```
 
-To stay on a fixed version, append a tag, branch or commit to the URL, e.g.
-`...brwa-ata/b-queue@21ca907`.
+To stay on a fixed version, append a release tag (or a branch or commit) to
+the URL, e.g. `...brwa-ata/b-queue@v0.2.0`. With uv you can also pin it in
+`pyproject.toml`:
+
+```toml
+[tool.uv.sources]
+b-queue = { git = "https://github.com/brwa-ata/b-queue", tag = "v0.2.0" }
+```
+
+Releases are listed under the repository's tags. After upgrading to a new
+release, run `python manage.py migrate` and restart the workers.
 
 Then add the app and pick a backend:
 
